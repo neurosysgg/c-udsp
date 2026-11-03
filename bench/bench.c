@@ -319,6 +319,34 @@ static void k_vsinc(void) {
   g_sink = g_out[5];
 }
 
+/* the same a semitone down (0.9439): a clip slowed to the tempo, the
+ * weights a tap at a time (vsinc_down) and from the rows (vsinc_rows) */
+static UDSP_VSINC g_vs_down, g_vs_rows;
+static uint64_t g_vs_down_pos;
+static void vs_down(UDSP_VSINC *k) {
+  if (!g_vs_table) {
+    k_vsinc();
+  }
+  if (!g_vs_rows.table) {
+    g_vs_down = g_vs;
+    g_vs_rows = g_vs;
+    udsp_vsinc_rows(
+        &g_vs_rows,
+        malloc(udsp_vsinc_rows_floats(UDSP_VSINC_ZEROS) * sizeof(float)));
+  }
+  const uint64_t step = (uint64_t)(0.9439 * UDSP_VSINC_ONE);
+  if ((g_vs_down_pos >> 32) + N > BIG / 4) {
+    g_vs_down_pos = 0;
+  }
+  udsp_vsinc_run(k, g_smp.frames, 2, 0, BIG / 4,
+                 (int64_t)(g_vs_down_pos >> 32) + 64, (uint32_t)g_vs_down_pos,
+                 step, g_out, 2, N / 2);
+  g_vs_down_pos += (uint64_t)(N / 2) * step;
+  g_sink = g_out[5];
+}
+static void k_vsinc_down(void) { vs_down(&g_vs_down); }
+static void k_vsinc_rows(void) { vs_down(&g_vs_rows); }
+
 static float g_yin_scratch[44100 / 40 + 2];
 static void k_yin(void) {
   g_sink = udsp_yin(g_smp.frames, 4096, 44100, 40.0f, 4000.0f, 0.15f,
@@ -700,6 +728,8 @@ static const KERNEL KERNELS[] = {
     {"resample", N, k_resample},
     {"sinc", N, k_sinc},
     {"vsinc", N, k_vsinc},
+    {"vsinc_down", N, k_vsinc_down},
+    {"vsinc_rows", N, k_vsinc_rows},
     {"yin4096", 4096, k_yin},
     {"svf", N, k_svf},
     {"eq", N, k_eq},

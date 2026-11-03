@@ -652,6 +652,33 @@ by clang's constant folder (fused), so its inputs differ from gcc's -- write it
 as two statements; and the bank's lanes are padded to the width, so a bits case
 hashes the bands, not the lanes.
 
+### The varispeed sinc's rows: slowed clips (session 315)
+
+ctui-daw's warped clips were 12 % of its corpus's time, ~70 % of their
+audio slowed to the tempo (speed <= 1), and there the weights cost the
+most: `vsinc_down` (0.9439) ran ~1.8x `vsinc` (1.0595). At speed <= 1 the
+scale is a whole 512 points a frame, so every tap reads the table 1024
+floats (4 KB) apart -- and every tap on a side reads one phase with one
+mu. `udsp_vsinc_rows` lays the points out phase-major (optional, ~160 KB
+at 32 zeros; NULL keeps the old path) and the weights become two rows read
+straight: the same values through the same mu, the same `t0 + mu dt`
+(written as two statements: clang's default contraction would fuse it),
+the same four sums. sinc_test's `test_vs_rows` compares both paths' bytes
+over 648 cases (every phase edge, channels 1-3, the window's edge); every
+variant passes, ctui-daw's corpus hashes as before. ns per call:
+
+| kernel | gcc-O2 | gcc-O2-v3 | gcc-O3-v3 | clang-O2 | clang-O3-v3 |
+|---|---|---|---|---|---|
+| vsinc_down (the points) | 141127 | 142349 | 146198 | 137654 | 141867 |
+| vsinc_rows | 41330 | 43640 | 43299 | 42321 | 39145 |
+| | 3.41x | 3.26x | 3.38x | 3.25x | 3.62x |
+
+Two traps: the left side read backwards isn't vectorized at -O2 (made
+forwards into a scratch row, then laid out), and the four sums as an
+array were merged with the caller's and kept in memory (a store and
+reload a step): returned as one float, summed as the run sums them.
+Faster than 1 the scale isn't a power of two, so it stays a point a tap.
+
 ### The EQ's wavefront: two lanes a section, two steps a hand-off (session 262)
 
 ctui-daw's EQ Eight (its s7 list: 17 % of dubstep's render, 52

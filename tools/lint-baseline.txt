@@ -7,6 +7,13 @@
 # 1..UDSP_R128_MAX_CHANNELS (r128.h)
 src/analysis/r128.c: Either the condition 'channels<4' is redundant or the array 'surround[9][8]' is accessed at index surround[9][*], which is out of bounds. [cppcheck:arrayIndexOutOfBoundsCond]
 
+# vsinc's rows (vs_weights_rows): the left side writes taps 0..zeros and
+# the right the rest up to taps; the analyzer can't relate the two (at
+# speeds up to 1 taps >= 2 zeros + 3), so it sees w[] past the left as
+# unwritten when the per-channel loops read it
+src/offline/sinc.c: The left operand of '*' is a garbage value [core.UndefinedBinaryOperatorResult]
+src/offline/sinc.c: The left operand of '*' is a garbage value [core.UndefinedBinaryOperatorResult]
+
 # every operand is int64_t: cppcheck's sign conversion isn't there
 src/offline/stretch.c: Expression 'm' can have a negative value. That is converted to an unsigned value and used in an unsigned calculation. [cppcheck:signConversion]
 

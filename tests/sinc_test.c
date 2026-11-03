@@ -377,6 +377,49 @@ static void ref_vsinc(const UDSP_VSINC *k, const float *in, uint32_t channels,
 
 /* slower, about 1, faster, past the widest; mono, stereo and three
  * channels; windows the kernel runs off at both ends: the old bits */
+/* the rows (speeds up to 1 from phase-major rows) against the points read
+ * a tap at a time: the same bits at every phase -- 0, either side of a
+ * phase's edge, the last -- channels 1-3, inside the window and past it */
+static void test_vs_rows(void) {
+  float *rows = malloc(udsp_vsinc_rows_floats(UDSP_VSINC_ZEROS) * sizeof *rows);
+  UDSP_VSINC kr = g_vs;
+  udsp_vsinc_rows(&kr, rows);
+  UDSP_TEST_ASSERT(udsp_vsinc_rows_floats(0) == 0 && kr.rows == rows &&
+                       !g_vs.rows,
+                   "the rows: optional, sized");
+  enum { N_IN = 900, N = 300 };
+  static float in[3 * N_IN], a[3 * N], b[3 * N];
+  for (size_t i = 0; i < 3 * N_IN; i++) {
+    in[i] = (float)((i * 7919) % 1000) / 1000.0f - 0.5f;
+  }
+  static const uint32_t fracs[] = {0u,          1u,          0x7fffffu,
+                                   0x800000u,   0x800001u,   0x12345678u,
+                                   0x80000000u, 0xff7fffffu, 0xff800000u,
+                                   0xff800001u, 0xfffffffeu, 0xffffffffu};
+  const uint64_t one = UDSP_VSINC_ONE;
+  const uint64_t steps[] = {one,           one - 1,      one - (one >> 9),
+                            one / 2 + 3,   speed_q(0.7), speed_q(0.25),
+                            speed_q(0.01), one + 12345,  speed_q(1.6)};
+  int same = 1, cases = 0;
+  for (size_t s = 0; s < sizeof steps / sizeof *steps; s++) {
+    for (size_t f = 0; f < sizeof fracs / sizeof *fracs; f++) {
+      for (uint32_t ch = 1; ch <= 3; ch++) {
+        /* from frame 40: the first outputs' taps before the window */
+        for (int64_t frame = 40; frame <= 400; frame += 360) {
+          udsp_vsinc_run(&g_vs, in, ch, 0, N_IN, frame, fracs[f], steps[s], a,
+                         ch, N);
+          udsp_vsinc_run(&kr, in, ch, 0, N_IN, frame, fracs[f], steps[s], b, ch,
+                         N);
+          same = same && !memcmp(a, b, (size_t)ch * N * sizeof(float));
+          cases++;
+        }
+      }
+    }
+  }
+  UDSP_TEST_ASSERT(same, "the rows' outputs: the same bits (%d cases)", cases);
+  free(rows);
+}
+
 static void test_vs_reference(void) {
   enum { IN = 3000, OUT = 600 };
   static float in[IN * 3], got[OUT * 3], want[OUT * 3];
@@ -438,6 +481,7 @@ int main(void) {
   test_vs_alias();
   test_vs_cut();
   test_vs_reference();
+  test_vs_rows();
   free(g_table);
   free(g_vtable);
   return udsp_test_summary();

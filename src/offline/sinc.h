@@ -82,12 +82,22 @@ typedef struct {
   /* zeros * UDSP_VSINC_PHASES + 2 points, |x| from 0, each followed by
    * its step to the next (the last's 0): pairs, a read one load */
   const float *table;
+  /* the same points phase by phase (udsp_vsinc_rows; NULL: none) */
+  const float *rows;
 } UDSP_VSINC;
 
 /* the floats udsp_vsinc_init's table needs (0 for zeros 0); zeros at
  * most UDSP_VSINC_ZEROS (the run's scratch is sized for it) */
 size_t udsp_vsinc_floats(uint32_t zeros);
 void udsp_vsinc_init(UDSP_VSINC *k, uint32_t zeros, float *table);
+
+/* Optional, after udsp_vsinc_init: the table again phase-major, so at
+ * speeds up to 1 (where the kernel's scale is a whole 512 points a
+ * frame, and every tap on a side reads one phase) an output's weights
+ * are two rows read straight rather than a point a tap -- the same
+ * outputs, bit for bit. udsp_vsinc_rows_floats(zeros) floats */
+size_t udsp_vsinc_rows_floats(uint32_t zeros);
+void udsp_vsinc_rows(UDSP_VSINC *k, float *rows);
 
 /* the input frames [*lo, *hi) the n outputs from (frame, frac) on read,
  * stepping by step (UDSP_VSINC_ONE a frame: the speed in 32.32) */

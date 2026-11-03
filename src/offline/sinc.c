@@ -287,6 +287,7 @@ size_t udsp_vsinc_floats(uint32_t zeros) {
 void udsp_vsinc_init(UDSP_VSINC *k, uint32_t zeros, float *table) {
   k->zeros = zeros;
   k->table = table;
+  k->rows = NULL;
   const double taps = 2.0 * zeros;
   const double delta = (VS_ATTEN_DB - 8.0) / (2.285 * 2.0 * PI * taps);
   const double fcut = 0.5 - delta * 0.5;
@@ -308,6 +309,32 @@ void udsp_vsinc_init(UDSP_VSINC *k, uint32_t zeros, float *table) {
     table[2 * i + 1] = table[2 * i + 2] - table[2 * i];
   }
   table[2 * (n + 1) + 1] = 0.0f;
+}
+
+/* a phase's row: the points at it, zero crossing 0 on (the taps a run
+ * reads at speeds up to 1 at most zeros + 6, the rest 0 -- what the
+ * limit's test weighs them), rounded to whole vectors */
+static size_t vs_row(uint32_t zeros) {
+  return ((size_t)zeros + 6 + 7) & ~(size_t)7;
+}
+
+size_t udsp_vsinc_rows_floats(uint32_t zeros) {
+  return zeros ? 2 * UDSP_VSINC_PHASES * vs_row(zeros) : 0;
+}
+
+void udsp_vsinc_rows(UDSP_VSINC *k, float *rows) {
+  const size_t len = vs_row(k->zeros);
+  for (uint32_t ph = 0; ph < UDSP_VSINC_PHASES; ph++) {
+    /* a phase's points, then their steps */
+    float *t0 = rows + 2 * ph * len, *dt = t0 + len;
+    for (size_t z = 0; z < len; z++) {
+      const size_t i = z * UDSP_VSINC_PHASES + ph;
+      const int in = z < k->zeros;
+      t0[z] = in ? k->table[2 * i] : 0.0f;
+      dt[z] = in ? k->table[2 * i + 1] : 0.0f;
+    }
+  }
+  k->rows = rows;
 }
 
 /* the kernel's half width at step, in input frames */
@@ -409,6 +436,60 @@ static void vs_weights(const float *table, int64_t d0, double p, double scale,
 #endif
 }
 
+/* vs_weights' at speeds up to 1 from the rows: the scale is 512 and the
+ * half width zeros + 1, so tap t's distance times the scale is exactly
+ * (zeros - t) * 512 + c left of the output (t <= zeros, c = 512 p) and
+ * (t - zeros - 1) * 512 + (512 - c) right of it -- one phase and one mu
+ * a side, the same point and mu each tap read there (512 - c whole at
+ * p 0: the next crossing, phase 0) */
+static float vs_weights_rows(const UDSP_VSINC *k, uint32_t fr, uint32_t taps,
+                             float *w) {
+  const uint32_t z = k->zeros;
+  const size_t len = vs_row(z);
+  const uint32_t mask = (1u << 23) - 1; /* c's fraction: fr's low 23 bits */
+  const float *l0 = k->rows + 2 * (size_t)(fr >> 23) * len, *ld = l0 + len;
+  const float mul = (float)((double)(fr & mask) / (double)(1u << 23));
+  const uint64_t q = (1ull << 32) - fr;       /* 512 - c, in 2^-23 */
+  const uint32_t whole = (uint32_t)(q >> 23); /* 0 .. 512 */
+  const float *r0 = k->rows + 2 * (size_t)(whole & 511) * len + (whole >> 9),
+              *rd = r0 + len;
+  const float mur = (float)((double)(q & mask) / (double)(1u << 23));
+  /* the left side by crossing (vectors), then laid out by tap */
+  float left[UDSP_VSINC_ZEROS + 1];
+  for (uint32_t i = 0; i <= z; i++) {
+    const float m = mul * ld[i]; /* apart: never fused (vs_weights' isn't) */
+    left[i] = l0[i] + m;
+  }
+  for (uint32_t t = 0; t <= z; t++) {
+    w[t] = left[z - t];
+  }
+  /* the right side: the rest of the taps (taps >= 2 zeros + 3 here) */
+  float *wr = w + z + 1;
+  const uint32_t nr = taps - z - 1;
+  for (uint32_t t = 0; t < nr; t++) {
+    const float m = mur * rd[t];
+    wr[t] = r0[t] + m;
+  }
+  /* the four lanes' sums, then their sum as the run makes it from
+   * vs_weights' (returned: an array of them stays in memory) */
+#if UDSP_HAVE_V4
+  UDSP_V4 s = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint32_t t = 0; t < taps; t += 4) {
+    s = s + udsp_v4load(w + t);
+  }
+  return (s[0] + s[1]) + (s[2] + s[3]);
+#else
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  for (uint32_t t = 0; t < taps; t += 4) {
+    s0 = s0 + w[t];
+    s1 = s1 + w[t + 1];
+    s2 = s2 + w[t + 2];
+    s3 = s3 + w[t + 3];
+  }
+  return (s0 + s1) + (s2 + s3);
+#endif
+}
+
 /* both channels of a stereo input's taps (all inside it) weighed: the
  * scalar loop's four accumulators a channel, in lanes */
 static void vs_dot2(const float *w, const float *x, uint32_t taps, float norm,
@@ -450,6 +531,7 @@ void udsp_vsinc_run(const UDSP_VSINC *k, const float *in, uint32_t channels,
   if (k->zeros > UDSP_VSINC_ZEROS || taps > VS_TAPS_MAX(UDSP_VSINC_ZEROS)) {
     return; /* a wider kernel than the scratch holds: not one made here */
   }
+  const int rows = k->rows && step <= UDSP_VSINC_ONE;
   for (size_t o = 0; o < n; o++) {
     const uint64_t at = (uint64_t)frac + (uint64_t)o * step;
     const int64_t f = frame + (int64_t)(at >> 32);
@@ -466,9 +548,14 @@ void udsp_vsinc_run(const UDSP_VSINC *k, const float *in, uint32_t channels,
     /* the weights, for every channel: taps j0 .. j0 + taps - 1 */
     const int64_t j0 = f - half + 1;
     const double p = (double)fr / (double)UDSP_VSINC_ONE;
-    float sum4[4];
-    vs_weights(k->table, 1 - half, p, scale, limit, taps, w, sum4);
-    const float sum = (sum4[0] + sum4[1]) + (sum4[2] + sum4[3]);
+    float sum;
+    if (rows) {
+      sum = vs_weights_rows(k, fr, taps, w);
+    } else {
+      float sum4[4];
+      vs_weights(k->table, 1 - half, p, scale, limit, taps, w, sum4);
+      sum = (sum4[0] + sum4[1]) + (sum4[2] + sum4[3]);
+    }
     const float norm = sum != 0.0f ? 1.0f / sum : 0.0f;
     const int inside =
         j0 >= in_first && j0 + (int64_t)taps <= in_first + (int64_t)in_n;
