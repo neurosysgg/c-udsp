@@ -624,6 +624,34 @@ In calls of 32 the same or better but gcc -v3 without a remainder (32,
 64 stages: 0.97x, the setup's stores); ctui-daw now calls the disperser
 with whole blocks once its knobs settle.
 
+### Recurrences side by side: ctui-daw's slower devices (session 314)
+
+ctui-daw's Transient Shaper, Bitcrush and Reverb were slower than the plugins
+they replace; perf put the time in serial recurrences run one chain at a time
+and scalar log2 / exp2. The same bits throughout: ulp.c's new bits cases (`os`,
+`sos`, `bands45`, `bank`, `fdn_whole`, `arrays`) equal the scalar build's in
+every build without FMA, the 52 cases ulp.c had before give HEAD's raw hashes
+(gcc -O2, -O2-v3, clang -v3), and ctui-daw's renders hash as before. ns per
+call (`results/s314-before.tsv`, `s314-after.tsv`; `*_loop` the scalar calls,
+unchanged, beside the array forms):
+
+| kernel | gcc-O2 | gcc-O2-v3 | clang-O2 | clang-O3-v3 | what |
+|---|---|---|---|---|---|
+| os4 | 3.91x | 3.88x | 1.87x | 2.92x | up and down at 4x: both paths of both channels in four lanes (their state already four floats in a row), in registers over the frames |
+| sos6 | 6.33x | 6.07x | 5.23x | 6.14x | a cascade as a wavefront: section k's channels in lanes 2k, 2k + 1, a frame behind k - 1, its input the lanes moved up two |
+| xover5 | 2.55x | 4.15x | 2.90x | 3.78x | 4 and 5 bands as xover3's wavefront, from a table: every section a unit of two lanes, a step's inputs gathered from the last step's outputs as 8-byte pairs (integers: no FP unit sees them) |
+| bank100 | 1.86x | 1.92x | 2.36x | 2.10x | four vectors of bands side by side over the frames: one alone waited on its own recurrence every stage |
+| follow100 | 2.22x | 2.03x | 1.96x | 1.78x | the same for the followers |
+| fdn_whole | 1.84x | 1.62x | 1.76x | 1.70x | no swing and whole frames (the shelf): a read's Hermite at 0 is its y0, read as runs a line at a time; a frame with a zero still reads four taps (the cubic decides a zero's sign) |
+| exp2f_n / exp2f_loop | 2.85x | 5.65x | 4.60x | 8.53x | `udsp_exp2f_n`, `udsp_log2f_n`: vexp2f / vlog2f over an array (log2: 1.99x, 3.00x, 3.86x, 7.72x) |
+| mix_add_lerp | 3.58x | 4.87x | 0.91x | 0.84x | g0 src[i] + g1 src[i + 1] added: gcc -O2 doesn't vectorize the loop (runtime count, aliasing); -O3 and clang already did |
+
+Untouched kernels within noise (comp's gcc-O2 0.87x and mix_add's 0.86x are run
+to run). Two traps on the way: a test's setup written `a + b * k` is contracted
+by clang's constant folder (fused), so its inputs differ from gcc's -- write it
+as two statements; and the bank's lanes are padded to the width, so a bits case
+hashes the bands, not the lanes.
+
 ### The EQ's wavefront: two lanes a section, two steps a hand-off (session 262)
 
 ctui-daw's EQ Eight (its s7 list: 17 % of dubstep's render, 52

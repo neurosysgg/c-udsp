@@ -276,6 +276,21 @@ static inline UDSP_VF udsp_vgather(const float *base, UDSP_VI idx) {
 #endif
 }
 
+/* any lane of a comparison's mask set */
+static inline int udsp_vany(UDSP_VI m) {
+#if defined(__AVX__)
+  return _mm256_movemask_ps((__m256)m) != 0;
+#elif defined(__SSE__)
+  return _mm_movemask_ps((__m128)m) != 0;
+#else
+  int any = 0;
+  for (int j = 0; j < UDSP_W; j++) {
+    any |= m[j];
+  }
+  return any != 0;
+#endif
+}
+
 /* fx/line.h's udsp_hermite per lane: the same operations in its order */
 static inline UDSP_VF udsp_vhermite(UDSP_VF ym1, UDSP_VF y0, UDSP_VF y1,
                                     UDSP_VF y2, UDSP_VF x) {

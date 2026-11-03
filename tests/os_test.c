@@ -1,5 +1,7 @@
 #include "udsp_test.h"
 
+#include <string.h>
+
 #include "fx/os.h"
 #include "fx/sos.h"
 
@@ -159,6 +161,42 @@ static void test_sos(void) {
   udsp_sos_stereo(&g1, z, 64);
   UDSP_TEST_ASSERT(same(y, z, 2 * 64),
                    "two sections: each in turn, in any blocks");
+  /* every length of cascade at once (a wavefront) against a section at a
+   * time, in calls shorter than the cascade too */
+  UDSP_SOS_SECTION many[UDSP_SOS_MAX];
+  for (int k = 0; k < UDSP_SOS_MAX; k++) {
+    many[k] = (UDSP_SOS_SECTION){0.3f + 0.05f * (float)k, -0.2f, 0.1f,
+                                 -0.5f + 0.1f * (float)k, 0.2f};
+  }
+  static const size_t LENS[] = {1, 2, 3, 5, 7, 8, 9, 64, 1, 300};
+  int all = 1;
+  for (int n = 2; n <= UDSP_SOS_MAX; n++) {
+    UDSP_SOS w, one[UDSP_SOS_MAX];
+    udsp_sos_init(&w, many, n);
+    for (int k = 0; k < n; k++) {
+      udsp_sos_init(&one[k], many + k, 1);
+    }
+    static float a[2 * 400], b[2 * 400];
+    for (int i = 0; i < 2 * 400; i++) {
+      a[i] = b[i] = (float)sin(i * 0.37 + n);
+    }
+    size_t at = 0;
+    for (size_t r = 0; r < sizeof LENS / sizeof *LENS; r++) {
+      udsp_sos_stereo(&w, a + 2 * at, LENS[r]);
+      at += LENS[r];
+    }
+    for (int k = 0; k < n; k++) {
+      udsp_sos_stereo(&one[k], b, at);
+    }
+    all &= same(a, b, 2 * at);
+    for (int k = 0; k < n; k++) {
+      all &= !memcmp(w.s[k], one[k].s[0], sizeof w.s[k]);
+    }
+  }
+  UDSP_TEST_ASSERT(all,
+                   "2 .. %d sections at once: a section at a time's bits "
+                   "and state, calls of 1 .. 300",
+                   UDSP_SOS_MAX);
 }
 
 int main(void) {

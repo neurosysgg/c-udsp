@@ -85,34 +85,66 @@ void udsp_bank_response(const UDSP_BANK *b, uint32_t i, float hz, unsigned rate,
   *im = (float)hi;
 }
 
-/* one stage over a vector of bands: v1 (the band-pass) times k */
-static inline UDSP_VF stage(UDSP_VF x, UDSP_VF a1, UDSP_VF a2, UDSP_VF a3,
-                            UDSP_VF k, float *ic1p, float *ic2p) {
-  const UDSP_VF ic1 = udsp_vload(ic1p), ic2 = udsp_vload(ic2p);
-  const UDSP_VF v3 = x - ic2;
-  const UDSP_VF v1 = a1 * ic1 + a2 * v3;
-  const UDSP_VF v2 = ic2 + a2 * ic1 + a3 * v3;
-  udsp_vstore(ic1p, v1 + v1 - ic1);
-  udsp_vstore(ic2p, v2 + v2 - ic2);
-  return k * v1;
+/* g vectors of bands side by side over the frames, so their recurrences
+ * overlap (one alone waits on its own every stage), the states held
+ * locally; each frame's stages in order (a stage: v1, the band-pass, times k)
+ */
+#define BANK_GROUP 4
+static inline void bank_group(UDSP_BANK *b, const float *x, size_t stride,
+                              float *out, size_t frames, uint32_t j,
+                              const int g) {
+  const uint32_t lanes = b->lanes, order = b->order;
+  UDSP_VF a1[BANK_GROUP], a2[BANK_GROUP], a3[BANK_GROUP], k[BANK_GROUP],
+      gain[BANK_GROUP], ic1[UDSP_BANK_ORDER][BANK_GROUP],
+      ic2[UDSP_BANK_ORDER][BANK_GROUP];
+  for (int q = 0; q < g; q++) {
+    const uint32_t at = j + (uint32_t)q * UDSP_W;
+    a1[q] = udsp_vload(b->a1 + at);
+    a2[q] = udsp_vload(b->a2 + at);
+    a3[q] = udsp_vload(b->a3 + at);
+    k[q] = udsp_vload(b->k + at);
+    gain[q] = udsp_vload(b->gain + at);
+    for (uint32_t s = 0; s < order; s++) {
+      ic1[s][q] = udsp_vload(b->ic1[s] + at);
+      ic2[s][q] = udsp_vload(b->ic2[s] + at);
+    }
+  }
+  for (size_t f = 0; f < frames; f++) {
+    UDSP_VF v[BANK_GROUP];
+    for (int q = 0; q < g; q++) {
+      v[q] = udsp_vsplat(x[f * stride]);
+    }
+    for (uint32_t s = 0; s < order; s++) {
+      for (int q = 0; q < g; q++) {
+        const UDSP_VF v3 = v[q] - ic2[s][q];
+        const UDSP_VF v1 = a1[q] * ic1[s][q] + a2[q] * v3;
+        const UDSP_VF v2 = ic2[s][q] + a2[q] * ic1[s][q] + a3[q] * v3;
+        ic1[s][q] = v1 + v1 - ic1[s][q];
+        ic2[s][q] = v2 + v2 - ic2[s][q];
+        v[q] = k[q] * v1;
+      }
+    }
+    for (int q = 0; q < g; q++) {
+      udsp_vstore(out + f * lanes + j + (uint32_t)q * UDSP_W, v[q] * gain[q]);
+    }
+  }
+  for (int q = 0; q < g; q++) {
+    for (uint32_t s = 0; s < order; s++) {
+      udsp_vstore(b->ic1[s] + j + (uint32_t)q * UDSP_W, ic1[s][q]);
+      udsp_vstore(b->ic2[s] + j + (uint32_t)q * UDSP_W, ic2[s][q]);
+    }
+  }
 }
 
-/* a vector of bands' coefficients stay in registers over the frames;
- * each frame's stages in order */
 void udsp_bank_run(UDSP_BANK *b, const float *x, size_t stride, float *out,
                    size_t frames) {
-  const uint32_t lanes = b->lanes, order = b->order;
-  for (uint32_t j = 0; j < lanes; j += UDSP_W) {
-    const UDSP_VF a1 = udsp_vload(b->a1 + j), a2 = udsp_vload(b->a2 + j),
-                  a3 = udsp_vload(b->a3 + j), k = udsp_vload(b->k + j),
-                  gain = udsp_vload(b->gain + j);
-    for (size_t f = 0; f < frames; f++) {
-      UDSP_VF v = udsp_vsplat(x[f * stride]);
-      for (uint32_t s = 0; s < order; s++) {
-        v = stage(v, a1, a2, a3, k, b->ic1[s] + j, b->ic2[s] + j);
-      }
-      udsp_vstore(out + f * lanes + j, v * gain);
-    }
+  const uint32_t lanes = b->lanes, step = BANK_GROUP * UDSP_W;
+  uint32_t j = 0;
+  for (; j + step <= lanes; j += step) {
+    bank_group(b, x, stride, out, frames, j, BANK_GROUP);
+  }
+  for (; j < lanes; j += UDSP_W) {
+    bank_group(b, x, stride, out, frames, j, 1);
   }
 }
 
@@ -130,25 +162,45 @@ void udsp_follow_set(UDSP_FOLLOW *f, uint32_t lanes, float attack,
 /* rising: held restarts; falling: held counts up, the release only once
  * it's past hold. Each lane's operations the scalar build's */
 #if UDSP_W > 1
-void udsp_follow_run(UDSP_FOLLOW *f, float *io, size_t frames) {
+#define FOLLOW_GROUP 4
+static inline void follow_group(UDSP_FOLLOW *f, float *io, size_t frames,
+                                uint32_t j, const int g) {
   const UDSP_VF att = udsp_vsplat(f->attack), rel = udsp_vsplat(f->release),
                 hold = udsp_vsplat(f->hold), one = udsp_vsplat(1.0f),
                 zero = udsp_vsplat(0.0f);
   const uint32_t lanes = f->lanes;
-  for (uint32_t j = 0; j < lanes; j += UDSP_W) {
-    UDSP_VF env = udsp_vload(f->env + j), held = udsp_vload(f->held + j);
-    for (size_t i = 0; i < frames; i++) {
-      float *p = io + i * lanes + j;
+  UDSP_VF env[FOLLOW_GROUP], held[FOLLOW_GROUP];
+  for (int q = 0; q < g; q++) {
+    env[q] = udsp_vload(f->env + j + (uint32_t)q * UDSP_W);
+    held[q] = udsp_vload(f->held + j + (uint32_t)q * UDSP_W);
+  }
+  for (size_t i = 0; i < frames; i++) {
+    for (int q = 0; q < g; q++) {
+      float *p = io + i * lanes + j + (uint32_t)q * UDSP_W;
       const UDSP_VF r = udsp_vabs(udsp_vload(p));
-      const UDSP_VI up = r > env;
-      held = udsp_vsel(up, zero, held + one);
+      const UDSP_VI up = r > env[q];
+      held[q] = udsp_vsel(up, zero, held[q] + one);
       const UDSP_VF step =
-          udsp_vsel(up, att, udsp_vsel(held > hold, rel, zero));
-      env += step * (r - env);
-      udsp_vstore(p, env);
+          udsp_vsel(up, att, udsp_vsel(held[q] > hold, rel, zero));
+      env[q] += step * (r - env[q]);
+      udsp_vstore(p, env[q]);
     }
-    udsp_vstore(f->env + j, env);
-    udsp_vstore(f->held + j, held);
+  }
+  for (int q = 0; q < g; q++) {
+    udsp_vstore(f->env + j + (uint32_t)q * UDSP_W, env[q]);
+    udsp_vstore(f->held + j + (uint32_t)q * UDSP_W, held[q]);
+  }
+}
+
+/* FOLLOW_GROUP vectors of lanes side by side: their recurrences overlap */
+void udsp_follow_run(UDSP_FOLLOW *f, float *io, size_t frames) {
+  const uint32_t lanes = f->lanes, step = FOLLOW_GROUP * UDSP_W;
+  uint32_t j = 0;
+  for (; j + step <= lanes; j += step) {
+    follow_group(f, io, frames, j, FOLLOW_GROUP);
+  }
+  for (; j < lanes; j += UDSP_W) {
+    follow_group(f, io, frames, j, 1);
   }
 }
 #else

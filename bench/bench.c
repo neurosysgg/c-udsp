@@ -20,6 +20,7 @@
 #include "analysis/spectrum.h"
 #include "analysis/yin.h"
 #include "base/fft.h"
+#include "fx/bank.h"
 #include "fx/conv.h"
 #include "fx/delay.h"
 #include "fx/disperse.h"
@@ -28,7 +29,9 @@
 #include "fx/fdn.h"
 #include "fx/gain.h"
 #include "fx/line.h"
+#include "fx/os.h"
 #include "fx/shape.h"
+#include "fx/sos.h"
 #include "fx/svf.h"
 #include "fx/xover.h"
 #include "fx/zdf.h"
@@ -492,6 +495,92 @@ static void k_fdn(void) {
   g_sink = g_out[3];
 }
 
+/* the FDN with the shelf's whole frames and no swing (its reads a tap) */
+static UDSP_FDN g_fdn_whole;
+static float *g_fdn_whole_mem;
+static void k_fdn_whole(void) {
+  udsp_fdn_stereo(&g_fdn_whole, g_in, g_out, N / 2);
+  g_sink = g_out[3];
+}
+
+/* 4x up and down again (the saturator's and the bitcrusher's) */
+static UDSP_OS g_os;
+static float g_hi[4 * N];
+static void k_os4(void) {
+  udsp_os_up(&g_os, g_in, g_hi, N / 2, 4);
+  udsp_os_down(&g_os, g_hi, g_out, N / 2, 4);
+  g_sink = g_out[3];
+}
+
+/* a fitted cascade of six biquads (a distortion's output filter) */
+static UDSP_SOS g_sos;
+static void k_sos6(void) {
+  memcpy(g_out, g_in, N * sizeof(float));
+  udsp_sos_stereo(&g_sos, g_out, N / 2);
+  g_sink = g_out[3];
+}
+
+/* five bands (a multiband rack's) */
+static UDSP_XOVER g_xover5;
+static float g_band5[5][N];
+static void k_xover5(void) {
+  float *out[5] = {g_band5[0], g_band5[1], g_band5[2], g_band5[3], g_band5[4]};
+  udsp_xover_split(&g_xover5, g_in, out, N / 2);
+  g_sink = g_band5[1][3];
+}
+
+/* a vocoder's 100 bands, order 2, then their followers: 256 frames */
+#define BANK_FRAMES 256
+static UDSP_BANK g_bank;
+static UDSP_FOLLOW g_follow;
+static float g_bank_out[UDSP_BANK_MAX * BANK_FRAMES];
+static void k_bank100(void) {
+  udsp_bank_run(&g_bank, g_in, 1, g_bank_out, BANK_FRAMES);
+  g_sink = g_bank_out[3];
+}
+static void k_follow100(void) {
+  udsp_follow_run(&g_follow, g_bank_out, BANK_FRAMES);
+  g_sink = g_bank_out[3];
+}
+
+/* log2 / exp2 over a block: the array forms and the scalar calls */
+static float g_lx[N];
+static void k_log2f_n(void) {
+  for (size_t i = 0; i < N; i++) {
+    g_lx[i] = 1e-3f + (g_in[i] < 0 ? -g_in[i] : g_in[i]);
+  }
+  udsp_log2f_n(g_lx, N);
+  g_sink = g_lx[3];
+}
+static void k_log2f_loop(void) {
+  for (size_t i = 0; i < N; i++) {
+    g_lx[i] = udsp_log2f(1e-3f + (g_in[i] < 0 ? -g_in[i] : g_in[i]));
+  }
+  g_sink = g_lx[3];
+}
+static void k_exp2f_n(void) {
+  for (size_t i = 0; i < N; i++) {
+    g_lx[i] = 8.0f * g_in[i];
+  }
+  udsp_exp2f_n(g_lx, N);
+  g_sink = g_lx[3];
+}
+static void k_exp2f_loop(void) {
+  for (size_t i = 0; i < N; i++) {
+    g_lx[i] = udsp_exp2f(8.0f * g_in[i]);
+  }
+  g_sink = g_lx[3];
+}
+
+/* a hundred bands' gains shifted by a fraction, 20 times (a vocoder's
+ * formant voices) */
+static void k_mix_add_lerp(void) {
+  for (int k = 0; k < 20; k++) {
+    udsp_mix_add_lerp(g_out, g_in + k, 100, 0.3f, 0.7f);
+  }
+  g_sink = g_out[3];
+}
+
 /* a chorus's modulated tap, a run of 64 at a time: the reads, then the
  * pushes; the sweep's sines */
 static float g_line_mem[4096], g_taps[N], g_turns[N];
@@ -629,6 +718,17 @@ static const KERNEL KERNELS[] = {
     {"udcomp3", N / 2, k_udcomp3},
     {"limiter", N / 2, k_limiter},
     {"fdn", N / 2, k_fdn},
+    {"fdn_whole", N / 2, k_fdn_whole},
+    {"os4", N / 2, k_os4},
+    {"sos6", N / 2, k_sos6},
+    {"xover5", N / 2, k_xover5},
+    {"bank100", BANK_FRAMES, k_bank100},
+    {"follow100", BANK_FRAMES, k_follow100},
+    {"log2f_n", N, k_log2f_n},
+    {"log2f_loop", N, k_log2f_loop},
+    {"exp2f_n", N, k_exp2f_n},
+    {"exp2f_loop", N, k_exp2f_loop},
+    {"mix_add_lerp", 2000, k_mix_add_lerp},
     {"line_reads", N, k_line_reads},
     {"sines", N, k_sines},
     {"zdf", N, k_zdf},
@@ -720,6 +820,32 @@ int main(int argc, char **argv) {
   g_fdn_mem = calloc(udsp_fdn_floats(48000), sizeof(float));
   udsp_fdn_init(&g_fdn, g_fdn_mem, 48000);
   udsp_fdn_set(&g_fdn, 1.0f, 2.0f, 6000.0f, 0.6f, 0.5f, 10.0f, 1.0f);
+  g_fdn_whole_mem = calloc(udsp_fdn_floats(48000), sizeof(float));
+  udsp_fdn_init(&g_fdn_whole, g_fdn_whole_mem, 48000);
+  udsp_fdn_set_shelf(&g_fdn_whole, 1, 30.0f, 6000.0f, 10.0f);
+  udsp_fdn_set(&g_fdn_whole, 1.0f, 2.0f, 1000.0f, 0.6f, 0.0f, 10.0f, 1.0f);
+  udsp_os_reset(&g_os);
+  {
+    UDSP_SOS_SECTION six[6];
+    for (int k = 0; k < 6; k++) {
+      six[k] = (UDSP_SOS_SECTION){1.0f, 0.3f * (float)k - 0.9f, 0.5f,
+                                  -0.6f + 0.2f * (float)k, 0.15f};
+    }
+    udsp_sos_init(&g_sos, six, 6);
+  }
+  {
+    const float hz5[4] = {170.0f, 390.0f, 1450.0f, 3640.0f};
+    udsp_xover_reset(&g_xover5);
+    udsp_xover_set(&g_xover5, 5, hz5, 48000);
+    float hz[100], q[100];
+    for (int k = 0; k < 100; k++) {
+      hz[k] = 30.0f * powf(600.0f, (float)k / 99.0f);
+      q[k] = 8.0f;
+    }
+    udsp_bank_reset(&g_bank);
+    udsp_bank_set(&g_bank, 100, hz, q, NULL, 2, 48000);
+    udsp_follow_set(&g_follow, g_bank.lanes, 48.0f, 960.0f, 0.0f);
+  }
   udsp_line_init(&g_line, g_line_mem, 4096);
   for (size_t i = 0; i < N; i++) {
     g_turns[i] = (float)i / (float)N;

@@ -38,6 +38,41 @@ static void test_log_exp(void) {
                    "log2 1 = 0, 2^0 = 1, 2^3 = 8 exactly");
 }
 
+/* the array forms: every element the scalar call's bits, over a length
+ * that leaves a tail (exp2f's clamps and log2f's denormals among them) */
+static void test_log_exp_n(void) {
+  enum { M = 1003 };
+  static float a[M], b[M];
+  int same = 1;
+  for (int i = 0; i < M; i++) {
+    a[i] = (float)ldexp(1.0 + fabs(noise()), (i % 300) - 150);
+  }
+  a[0] = 1.0f;
+  a[1] = 1e-40f;
+  memcpy(b, a, sizeof a);
+  udsp_log2f_n(b, M);
+  for (int i = 0; i < M; i++) {
+    const float r = udsp_log2f(a[i]);
+    same &= !memcmp(&r, &b[i], sizeof r);
+  }
+  UDSP_TEST_ASSERT(same, "log2f_n: the scalar's bits everywhere");
+  for (int i = 0; i < M; i++) {
+    a[i] = noise() * 300.0f;
+  }
+  a[0] = 0.0f;
+  a[1] = -0.0f;
+  a[2] = -126.5f;
+  a[3] = 127.5f;
+  memcpy(b, a, sizeof a);
+  udsp_exp2f_n(b, M);
+  same = 1;
+  for (int i = 0; i < M; i++) {
+    const float r = udsp_exp2f(a[i]);
+    same &= !memcmp(&r, &b[i], sizeof r);
+  }
+  UDSP_TEST_ASSERT(same, "exp2f_n: the scalar's bits everywhere");
+}
+
 /* a square wave of amplitude amp as the key: its peak and RMS are amp
  * every frame, so the gain settles where the curve says */
 static float comp_settled(UDSP_COMP *c, float amp, size_t frames) {
@@ -808,6 +843,7 @@ static void test_maxim(void) {
 int main(void) {
   printf("dyn_test\n");
   test_log_exp();
+  test_log_exp_n();
   test_comp();
   test_comp_second();
   test_gate();

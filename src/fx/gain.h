@@ -21,6 +21,12 @@ void udsp_gain_stereo(float *buf, size_t frames, float gl, float gr);
  * matches one built as "scale, then add" */
 void udsp_mix_add(float *dst, const float *src, size_t n, float gain);
 
+/* dst[i] += g0 * src[i] + g1 * src[i + 1] over n samples (src n + 1 long):
+ * src read between its samples, a line's weights. Each one in that
+ * order: the products, their sum, then the add */
+void udsp_mix_add_lerp(float *dst, const float *src, size_t n, float g0,
+                       float g1);
+
 /* how a pan position (-1 left .. 0 centre .. 1 right) becomes two gains:
  * - BALANCE: the centre is unity on both sides, a side is attenuated on
  *   an equal-power curve as the pan moves away from it (a track

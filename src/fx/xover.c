@@ -1,5 +1,6 @@
 #include "fx/xover.h"
 
+#include <stdint.h>
 #include <string.h>
 
 #include "base/fft.h"
@@ -267,15 +268,160 @@ static void split3(UDSP_XOVER *x, const float *in, float *const *out,
   lanes_out(&w.c, x->sec[0][2], x->sec[1][2]);
   lanes_out(&w.g, x->ap[0][1], NULL);
 }
+
+/* Four or five bands the same way, built from a table: every section of
+ * every split and allpass a unit of two lanes (L R), W / 2 units a vector,
+ * each unit a frame behind the one feeding it. A step ticks them all on
+ * the outputs of the step before (gathered from a buffer), each lane the
+ * operations of split() or allpass() for its section, so the same bits. */
+enum { XU_A, XU_B, XU_C, XU_AP };
+#define XU_MAX                                                                 \
+  (3 * (UDSP_XOVER_BANDS - 1) +                                                \
+   (UDSP_XOVER_BANDS - 1) * (UDSP_XOVER_BANDS - 2) / 2)
+#define XU_PER (UDSP_W / 2)
+#define XV_MAX ((XU_MAX + XU_PER - 1) / XU_PER)
+
+typedef struct {
+  int kind, src, lag; /* src -1: the input */
+  float (*ic)[2];     /* the section's state, a channel */
+  const UDSP_XOVER_SPLIT *c;
+} UNIT;
+
+typedef struct {
+  UDSP_VF a1, a2, a3, k, k2, ic0, ic1;
+  UDSP_VI lp, hp, lag; /* the low pass's output, the high pass's, else the
+                          allpass's */
+} VUNITS;
+
+static int units(UDSP_XOVER *x, UNIT *u, int *band_unit) {
+  const int n = x->bands;
+  int m = 0;
+  for (int s = 0; s < n - 1; s++) {
+    const int a = m;
+    u[m++] = (UNIT){XU_A, s ? a - 1 : -1, 2 * s, x->sec[s][0], &x->c[s]};
+    u[m++] = (UNIT){XU_B, a, 2 * s + 1, x->sec[s][1], &x->c[s]};
+    u[m++] = (UNIT){XU_C, a, 2 * s + 1, x->sec[s][2], &x->c[s]};
+    band_unit[s] = a + 1;
+  }
+  band_unit[n - 1] = m - 1;
+  for (int b = 0; b < n - 2; b++) {
+    for (int s = b + 1; s < n - 1; s++) {
+      const int from = band_unit[b];
+      u[m] = (UNIT){XU_AP, from, u[from].lag + 1, x->ap[b][s], &x->c[s]};
+      band_unit[b] = m++;
+    }
+  }
+  return m;
+}
+
+/* a pair of floats moved as one (a unit's L R): as an integer, so no
+ * FP unit ever sees the bits */
+typedef uint64_t PAIR __attribute__((may_alias));
+typedef uint64_t PAIRS __attribute__((vector_size(UDSP_W * 4)));
+
+static inline void wave_n(UDSP_XOVER *x, const float *in, float *const *out,
+                          size_t frames, const int bands) {
+  UNIT u[XV_MAX * XU_PER];
+  int band_unit[UDSP_XOVER_BANDS];
+  const int nu = units(x, u, band_unit), nv = (nu + XU_PER - 1) / XU_PER;
+  /* idle lanes: no coefficients, no state -- zeros on zeros */
+  float idle[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+  static const UDSP_XOVER_SPLIT none;
+  for (int i = nu; i < nv * XU_PER; i++) {
+    u[i] = (UNIT){XU_AP, -1, 0, idle, &none};
+  }
+  /* the pairs a step leaves: each unit's output, then each one's v2 (an
+   * A's, for its B), then the input's frame */
+  enum { NP = XV_MAX * XU_PER, IN_PAIR = 2 * NP };
+  VUNITS v[XV_MAX];
+  int src[XV_MAX * XU_PER];
+  for (int g = 0; g < nv; g++) {
+    for (int j = 0; j < UDSP_W; j++) {
+      const UNIT *e = &u[g * XU_PER + j / 2];
+      const int ch = j % 2;
+      v[g].a1[j] = e->c->a1;
+      v[g].a2[j] = e->c->a2;
+      v[g].a3[j] = e->c->a3;
+      v[g].k[j] = e->c->k;
+      v[g].k2[j] = 2.0f * e->c->k;
+      v[g].ic0[j] = e->ic[ch][0];
+      v[g].ic1[j] = e->ic[ch][1];
+      v[g].lp[j] = e->kind == XU_B ? -1 : 0;
+      v[g].hp[j] = e->kind == XU_A || e->kind == XU_C ? -1 : 0;
+      v[g].lag[j] = e->lag;
+    }
+  }
+  for (int i = 0; i < nv * XU_PER; i++) {
+    src[i] = u[i].src < 0 ? IN_PAIR : u[i].src + (u[i].kind == XU_B ? NP : 0);
+  }
+  PAIR buf[2][IN_PAIR + 1] = {{0}};
+  const int n = (int)frames, maxlag = 2 * bands - 3;
+  for (int t = 0; t < n + maxlag; t++) {
+    PAIR *prev = buf[t & 1], *cur = buf[(t + 1) & 1];
+    prev[IN_PAIR] = t < n ? *(const PAIR *)(in + 2 * t) : 0;
+    const int edge = t < maxlag || t >= n;
+    UDSP_UNROLL
+    for (int g = 0; g < nv; g++) {
+      PAIRS d;
+      UDSP_UNROLL
+      for (int j = 0; j < XU_PER; j++) {
+        d[j] = prev[src[g * XU_PER + j]];
+      }
+      const UDSP_VF xin = (UDSP_VF)d;
+      VUNITS *w = &v[g];
+      const UDSP_VF v3 = xin - w->ic1;
+      const UDSP_VF v1 = w->a1 * w->ic0 + w->a2 * v3;
+      const UDSP_VF v2 = w->ic1 + w->a2 * w->ic0 + w->a3 * v3;
+      const UDSP_VF n0 = 2.0f * v1 - w->ic0, n1 = 2.0f * v2 - w->ic1;
+      const UDSP_VF y = udsp_vsel(
+          w->lp, v2, udsp_vsel(w->hp, xin - w->k * v1 - v2, xin - w->k2 * v1));
+      if (edge) {
+        const UDSP_VI tt = (UDSP_VI){0} + t;
+        const UDSP_VI on = (tt >= w->lag) & (tt - w->lag < n);
+        w->ic0 = udsp_vsel(on, n0, w->ic0);
+        w->ic1 = udsp_vsel(on, n1, w->ic1);
+      } else {
+        w->ic0 = n0;
+        w->ic1 = n1;
+      }
+      udsp_vstore((float *)(cur + g * XU_PER), y);
+      udsp_vstore((float *)(cur + NP + g * XU_PER), v2);
+    }
+    UDSP_UNROLL
+    for (int b = 0; b < bands; b++) {
+      const int f = t - u[band_unit[b]].lag;
+      if (!edge || (f >= 0 && f < n)) {
+        *(PAIR *)(out[b] + 2 * f) = cur[band_unit[b]];
+      }
+    }
+  }
+  for (int i = 0; i < nu; i++) {
+    const VUNITS *w = &v[i / XU_PER];
+    for (int ch = 0; ch < 2; ch++) {
+      u[i].ic[ch][0] = w->ic0[(i % XU_PER) * 2 + ch];
+      u[i].ic[ch][1] = w->ic1[(i % XU_PER) * 2 + ch];
+    }
+  }
+}
+
+static void wave(UDSP_XOVER *x, const float *in, float *const *out,
+                 size_t frames) {
+  if (x->bands == 4) {
+    wave_n(x, in, out, frames, 4);
+  } else {
+    wave_n(x, in, out, frames, 5);
+  }
+}
+
 #endif
 
 void udsp_xover_split(UDSP_XOVER *x, const float *in, float *const *out,
                       size_t frames) {
   const int n = x->bands;
 #if defined(UDSP_HAVE_V4)
-  if (n == 3 && !x->lr2) {
+  if (n >= 3 && !x->lr2) {
     if (frames) {
-      split3(x, in, out, frames);
+      (n == 3 ? split3 : wave)(x, in, out, frames);
     }
     return;
   }

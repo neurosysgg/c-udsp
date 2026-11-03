@@ -38,6 +38,7 @@
 #include "analysis/spectrum.h"
 #include "analysis/yin.h"
 #include "base/fft.h"
+#include "fx/bank.h"
 #include "fx/conv.h"
 #include "fx/delay.h"
 #include "fx/disperse.h"
@@ -45,7 +46,9 @@
 #include "fx/eq.h"
 #include "fx/fdn.h"
 #include "fx/gain.h"
+#include "fx/os.h"
 #include "fx/shape.h"
+#include "fx/sos.h"
 #include "fx/svf.h"
 #include "fx/xover.h"
 #include "fx/zdf.h"
@@ -570,6 +573,151 @@ static double k_fdn(const float *x, size_t n) {
   return 0.0;
 }
 
+/* the reverb with the shelf's whole frames and no swing (each read a tap),
+ * a stretch of silence in its input (the zeros' four-tap reads) */
+static double k_fdn_whole(const float *x, size_t n) {
+  static float in[MAXN];
+  memcpy(in, x, n * sizeof(float));
+  memset(in + n / 4, 0, n / 4 * sizeof(float));
+  static const size_t cuts[] = {1, 7, 16, 33, 100, 255, 3, 512};
+  float *mem = calloc(udsp_fdn_floats(48000), sizeof(float));
+  UDSP_FDN f;
+  udsp_fdn_init(&f, mem, 48000);
+  udsp_fdn_set_shelf(&f, 1, 40.0f, 6000.0f, 12.0f);
+  udsp_fdn_set(&f, 0.4f, 1.2f, 1000.0f, 0.7f, 0.0f, 3.0f, 0.8f);
+  size_t at = 0;
+  for (int c = 0; c < 120; c++) {
+    size_t m = cuts[c % 8];
+    m = m < n / 2 - at ? m : n / 2 - at;
+    udsp_fdn_stereo(&f, in + 2 * at, g_got, m);
+    hash_floats(g_got, 2 * m);
+    at = at + m == n / 2 ? 0 : at + m;
+  }
+  free(mem);
+  return 0.0;
+}
+
+/* 2x and 4x up and down, in calls of uneven lengths */
+static double k_os(const float *x, size_t n) {
+  static float hi[4 * MAXN], back[MAXN];
+  for (unsigned f = 2; f <= 4; f += 2) {
+    UDSP_OS o;
+    udsp_os_reset(&o);
+    for (size_t at = 0, k = 1; at < n / 2; at += k, k = k % 13 + 2) {
+      const size_t m = k < n / 2 - at ? k : n / 2 - at;
+      udsp_os_up(&o, x + 2 * at, hi + 2 * f * at, m, f);
+      udsp_os_down(&o, hi + 2 * f * at, back + 2 * at, m, f);
+    }
+    hash_floats(hi, f * n);
+    hash_floats(back, n);
+  }
+  return 0.0;
+}
+
+/* cascades of 1 .. UDSP_SOS_MAX biquads, in calls of uneven lengths */
+static double k_sos(const float *x, size_t n) {
+  /* no a * b + c: clang contracts it (DESIGN.md "Bits") */
+  UDSP_SOS_SECTION sec[UDSP_SOS_MAX];
+  for (int k = 0; k < UDSP_SOS_MAX; k++) {
+    const float u = 0.05f * (float)k, v = 0.1f * (float)k;
+    sec[k] = (UDSP_SOS_SECTION){0.3f + u, -0.2f, 0.1f, -0.5f + v, 0.2f};
+  }
+  for (int m = 1; m <= UDSP_SOS_MAX; m++) {
+    UDSP_SOS f;
+    udsp_sos_init(&f, sec, m);
+    memcpy(g_got, x, n * sizeof(float));
+    for (size_t at = 0, k = 1; at < n / 2; at += k, k = k % 13 + 2) {
+      udsp_sos_stereo(&f, g_got + 2 * at, k < n / 2 - at ? k : n / 2 - at);
+    }
+    hash_floats(g_got, n);
+  }
+  return 0.0;
+}
+
+/* 2, 4 and 5 bands, retuned between calls of uneven lengths, the input
+ * in the last band's buffer every other call */
+static double k_bands45(const float *x, size_t n) {
+  static float b[5][MAXN];
+  for (int bands = 2; bands <= 5; bands++) {
+    UDSP_XOVER xo;
+    udsp_xover_reset(&xo);
+    for (size_t at = 0, k = 1, r = 0; at < n / 2;
+         at += k, k = k % 13 + 2, r++) {
+      const float lo = 10.0f * (float)(r % 5), hi = 50.0f * (float)(r % 3);
+      const float hz[4] = {100.0f + lo, 400.0f, 1500.0f, 3600.0f + hi};
+      udsp_xover_set(&xo, bands, hz, 48000);
+      const size_t m = k < n / 2 - at ? k : n / 2 - at;
+      float *out[5] = {b[0] + 2 * at, b[1] + 2 * at, b[2] + 2 * at,
+                       b[3] + 2 * at, b[4] + 2 * at};
+      const float *in = x + 2 * at;
+      if (r % 2) {
+        memcpy(out[bands - 1], in, 2 * m * sizeof(float));
+        in = out[bands - 1];
+      }
+      udsp_xover_split(&xo, in, out, m);
+    }
+    for (int k = 0; k < bands; k++) {
+      hash_floats(b[k], n);
+    }
+  }
+  return 0.0;
+}
+
+/* a vocoder's bank (100 bands, orders 1 .. 4) and its followers, in calls
+ * of uneven lengths */
+static double k_bank(const float *x, size_t n) {
+  static float out[UDSP_BANK_MAX * 64];
+  float hz[100], q[100];
+  for (int k = 0; k < 100; k++) {
+    const float t = 0.1f * (float)k;
+    hz[k] = 30.0f * powf(600.0f, (float)k / 99.0f);
+    q[k] = 4.0f + t;
+  }
+  for (uint32_t order = 1; order <= UDSP_BANK_ORDER; order++) {
+    static UDSP_BANK b;
+    static UDSP_FOLLOW fo;
+    memset(&b, 0, sizeof b);
+    memset(&fo, 0, sizeof fo);
+    udsp_bank_set(&b, 100, hz, q, NULL, order, 48000);
+    udsp_follow_set(&fo, b.lanes, 24.0f, 480.0f, 64.0f);
+    for (size_t at = 0, k = 1; at + 64 <= n / 2; at += k, k = k % 63 + 2) {
+      /* each frame's 100 bands (not the lanes past them: their count is
+       * the target's width) */
+      udsp_bank_run(&b, x + 2 * at, 2, out, k);
+      for (size_t f = 0; f < k; f++) {
+        hash_floats(out + f * b.lanes, 100);
+      }
+      udsp_follow_run(&fo, out, k);
+      for (size_t f = 0; f < k; f++) {
+        hash_floats(out + f * b.lanes, 100);
+      }
+    }
+  }
+  return 0.0;
+}
+
+/* log2 and exp2 over a block at once, and a shifted mix: bits */
+static double k_arrays(const float *x, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    g_got[i] = 1e-4f + fabsf(x[i]);
+  }
+  udsp_log2f_n(g_got, n - 3);
+  hash_floats(g_got, n);
+  for (size_t i = 0; i < n; i++) {
+    g_got[i] = 30.0f * x[i];
+  }
+  udsp_exp2f_n(g_got, n - 5);
+  hash_floats(g_got, n);
+  memset(g_got, 0, n * sizeof(float));
+  for (int k = 0; k < 7; k++) {
+    const float u = 0.2f * (float)k;
+    udsp_mix_add_lerp(g_got, x + k, n - 1 - (size_t)k - 2, 0.3f * (float)k,
+                      1.0f - u);
+  }
+  hash_floats(g_got, n);
+  return 0.0;
+}
+
 static double k_waveshape(const float *x, size_t n) {
   for (int k = 0; k < UDSP_SHAPES; k++) {
     memcpy(g_got, x, n * sizeof(float));
@@ -1054,6 +1202,12 @@ static const KERNEL KERNELS[] = {
     {"dyn", M_BITS, 0.0, k_dyn, 2048},
     {"bands", M_BITS, 0.0, k_bands, 2048},
     {"fdn", M_BITS, 0.0, k_fdn, 2048},
+    {"fdn_whole", M_BITS, 0.0, k_fdn_whole, 2048},
+    {"os", M_BITS, 0.0, k_os, 2048},
+    {"sos", M_BITS, 0.0, k_sos, 2048},
+    {"bands45", M_BITS, 0.0, k_bands45, 2048},
+    {"bank", M_BITS, 0.0, k_bank, 2048},
+    {"arrays", M_BITS, 0.0, k_arrays, 2048},
     {"waveshape", M_BITS, 0.0, k_waveshape, 2048},
     {"shape_mix", M_BITS, 0.0, k_shape_mix, 2048},
     {"log2f", M_ELEM, 4.0, k_log2f, 2048},

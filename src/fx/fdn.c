@@ -357,6 +357,17 @@ static void fdn_lanes(UDSP_FDN *f, const float *in, float *wet, size_t frames) {
   const float depth = f->depth, damp = f->damp, width = f->width;
   const float damp2 = f->damp2;
   const int two = f->shelf2_db_s > 0.0f;
+  /* no swing and whole frames (the shelf's): a read's Hermite at 0 is its
+   * y0, a tap -- a run of them a block, a line at a time. But for a zero,
+   * whose sign the cubic's other taps decide: that frame reads all four */
+  int whole = depth == 0.0f;
+  UDSP_VI ilen[FG];
+  UDSP_UNROLL
+  for (int g = 0; g < FG; g++) {
+    ilen[g] = __builtin_convertvector(len[g], UDSP_VI);
+    whole &= !udsp_vany(__builtin_convertvector(ilen[g], UDSP_VF) != len[g]);
+  }
+  UDSP_VF yb[FDN_BLOCK][FG];
   /* a block's frames: each one's lines before the Hadamard (the sums')
    * and its pushes, lines in order */
   UDSP_VF sb[FDN_BLOCK][FG], vb[FDN_BLOCK][FG];
@@ -365,6 +376,16 @@ static void fdn_lanes(UDSP_FDN *f, const float *in, float *wet, size_t frames) {
   const float *sf = (const float *)sb, *vf = (const float *)vb;
   for (size_t n0 = 0; n0 < frames; n0 += room) {
     const size_t b = frames - n0 < room ? frames - n0 : room;
+    if (whole) {
+      for (int i = 0; i < UDSP_FDN_N; i++) {
+        const int g = i / UDSP_W, j = i % UDSP_W;
+        const float *ring = base + off[g][j];
+        const int at = w[g][j] - ilen[g][j], m = mask[g][j];
+        for (size_t k = 0; k < b; k++) {
+          yb[k][g][j] = ring[(at + (int)k) & m];
+        }
+      }
+    }
     for (size_t k = 0; k < b; k++) {
       const size_t n = n0 + k;
       float x = 0.5f * (in[2 * n] + in[2 * n + 1]), xa = 0.0f;
@@ -389,16 +410,19 @@ static void fdn_lanes(UDSP_FDN *f, const float *in, float *wet, size_t frames) {
       UDSP_VF s[FG];
       UDSP_UNROLL
       for (int g = 0; g < FG; g++) {
-        const UDSP_VF d =
-            len[g] + depth * (1.0f + mod_c[g] * mc + mod_s[g] * ms);
-        const UDSP_VI i = __builtin_convertvector(d, UDSP_VI);
-        const UDSP_VF fr = d - __builtin_convertvector(i, UDSP_VF);
-        UDSP_VF y0, y1, y2;
-        /* the next push is k frames on from w: those before it wait */
-        const UDSP_VF ym1 =
-            udsp_vtaps(base, off[g], (w[g] + (int)k - i) & mask[g], mask[g],
-                       &y0, &y1, &y2);
-        const UDSP_VF y = udsp_vhermite(ym1, y0, y1, y2, fr);
+        UDSP_VF y = yb[k][g];
+        if (!whole || udsp_vany(y == 0.0f)) {
+          const UDSP_VF d =
+              len[g] + depth * (1.0f + mod_c[g] * mc + mod_s[g] * ms);
+          const UDSP_VI i = __builtin_convertvector(d, UDSP_VI);
+          const UDSP_VF fr = d - __builtin_convertvector(i, UDSP_VF);
+          UDSP_VF y0, y1, y2;
+          /* the next push is k frames on from w: those before it wait */
+          const UDSP_VF ym1 =
+              udsp_vtaps(base, off[g], (w[g] + (int)k - i) & mask[g], mask[g],
+                         &y0, &y1, &y2);
+          y = udsp_vhermite(ym1, y0, y1, y2, fr);
+        }
         lp[g] += damp * (y - lp[g]);
         /* the shelf: the low-pass and hf of the rest (0: the low-pass) */
         s[g] = lp[g] + hf[g] * (y - lp[g]);

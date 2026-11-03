@@ -39,6 +39,21 @@ void udsp_mix_add(float *dst, const float *src, size_t n, float gain) {
   }
 }
 
+void udsp_mix_add_lerp(float *dst, const float *src, size_t n, float g0,
+                       float g1) {
+  size_t i = 0;
+#if UDSP_W > 1
+  const UDSP_VF a = udsp_vsplat(g0), b = udsp_vsplat(g1);
+  for (; i + UDSP_W <= n; i += UDSP_W) {
+    udsp_vstore(dst + i, udsp_vload(dst + i) + (a * udsp_vload(src + i) +
+                                                b * udsp_vload(src + i + 1)));
+  }
+#endif
+  for (; i < n; i++) {
+    dst[i] += g0 * src[i] + g1 * src[i + 1];
+  }
+}
+
 void udsp_pan_gains(float pan, UDSP_PAN_LAW law, float *gl, float *gr) {
   pan = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan);
   const float quarter = 1.5707963267948966f;

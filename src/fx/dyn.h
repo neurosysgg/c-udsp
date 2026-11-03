@@ -20,6 +20,10 @@
  * (bench/ulp.c) */
 float udsp_log2f(float x);
 float udsp_exp2f(float x);
+/* the same over n floats in place, at the target's width: each one the
+ * scalar call's bits */
+void udsp_log2f_n(float *x, size_t n);
+void udsp_exp2f_n(float *x, size_t n);
 
 #define UDSP_DB_PER_LOG2 6.0205999f /* 20 log10(2) */
 

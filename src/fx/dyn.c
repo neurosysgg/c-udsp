@@ -83,6 +83,30 @@ static UDSP_VF vexp2f(UDSP_VF x) {
 }
 #endif
 
+void udsp_log2f_n(float *x, size_t n) {
+  size_t i = 0;
+#if UDSP_W > 1
+  for (; i + UDSP_W <= n; i += UDSP_W) {
+    udsp_vstore(x + i, vlog2f(udsp_vload(x + i)));
+  }
+#endif
+  for (; i < n; i++) {
+    x[i] = udsp_log2f(x[i]);
+  }
+}
+
+void udsp_exp2f_n(float *x, size_t n) {
+  size_t i = 0;
+#if UDSP_W > 1
+  for (; i + UDSP_W <= n; i += UDSP_W) {
+    udsp_vstore(x + i, vexp2f(udsp_vload(x + i)));
+  }
+#endif
+  for (; i < n; i++) {
+    x[i] = udsp_exp2f(x[i]);
+  }
+}
+
 /* x[i] = scale * log2(x[i]), x floored at lo (> 0) */
 static void log2_scaled(float *x, size_t n, float lo, float scale) {
   size_t i = 0;
