@@ -335,6 +335,24 @@ stretch.c   a phase vocoder's time stretch, offline: Hann frames (~21 ms),
             angles its own series (no libm's atan2 / sin / cos), so the
             same bits on every libc (ctui-daw's convolver's pitch: the
             response stretched by the ratio, then read that much faster)
+pv.c        a phase vocoder resynthesis driven by where each frame is
+            read (pos[j]: the caller's map, bent anywhere -- ctui-daw's
+            Tonal mode through a tempo map and its warp markers), hop
+            win / 4, Hann twice; identity phase locking with the channels
+            locked together (one rotation for every channel, each peak's
+            phase from the channel loudest there: a stereo image keeps
+            its phase differences); a bin silent last frame takes its own
+            phase (a sound starting). Transients: the input's onsets found
+            first (spectral rise, its peak, the 64 frames whose energy
+            jumped most), the frames around each read one to one (the
+            first's phases reset), those before and after held off it --
+            an attack comes out once instead of as copies a hop apart; the
+            map bends by a window there (a tone under a hit dips briefly
+            where the read jumps). Formants: the cepstral envelope (its
+            first `lifter` coefficients) moved against the resample that
+            follows, so a voice transposed keeps its formants. Its
+            elementary functions are elem.h's series (sin, cos, atan2,
+            ln, exp; stretch.c's too): the same bits on every libc
 irfb.c      an impulse response fed back through itself (Kilohearts'
             Convolver's feedback, baked into ctui-daw's convolver's
             response): H / (1 - g e^(-iwd) H) over one real transform

@@ -35,6 +35,7 @@
 #include "fx/svf.h"
 #include "fx/xover.h"
 #include "fx/zdf.h"
+#include "offline/pv.h"
 #include "offline/sinc.h"
 #include "synth/adsr.h"
 #include "synth/lfo.h"
@@ -296,6 +297,31 @@ static void k_sinc(void) {
   udsp_sinc_run(&g_sinc, g_smp.frames, 0, BIG / 2, g_sinc_pos, g_out, N);
   g_sinc_pos += N;
   g_sink = g_out[5];
+}
+
+/* the phase vocoder, stereo, a stretch by 1.25 with its transients kept
+ * (a clip in ctui-daw's Tonal mode): PV_OUT frames out of the long
+ * stretch's music, a call */
+#define PV_OUT 16384
+static float *g_pv_x, *g_pv_y, *g_pv_s;
+static double *g_pv_pos;
+static void k_pv(void) {
+  static const UDSP_PV pv = {.win = 1024, .channels = 2, .transients = 1};
+  const size_t frames = udsp_pv_frames(&pv, PV_OUT);
+  if (!g_pv_x) {
+    g_pv_x = malloc(2 * PV_OUT * sizeof(float));
+    for (size_t i = 0; i < 2 * PV_OUT; i++) {
+      g_pv_x[i] = g_big[i];
+    }
+    g_pv_y = malloc(2 * PV_OUT * sizeof(float));
+    g_pv_s = malloc(udsp_pv_scratch(&pv, PV_OUT) * sizeof(float));
+    g_pv_pos = malloc(frames * sizeof(double));
+  }
+  for (size_t j = 0; j < frames; j++) {
+    g_pv_pos[j] = udsp_pv_centre(&pv, j) / 1.25;
+  }
+  udsp_pv_run(&pv, g_pv_x, PV_OUT, g_pv_pos, g_pv_y, PV_OUT, g_pv_s);
+  g_sink = g_pv_y[100];
 }
 
 /* the varispeed sinc at 1.0595 (a semitone up), stereo: a warped clip
@@ -727,6 +753,7 @@ static const KERNEL KERNELS[] = {
     {"sampler", N, k_sampler},
     {"resample", N, k_resample},
     {"sinc", N, k_sinc},
+    {"pv", PV_OUT, k_pv},
     {"vsinc", N, k_vsinc},
     {"vsinc_down", N, k_vsinc_down},
     {"vsinc_rows", N, k_vsinc_rows},

@@ -4,54 +4,10 @@
 #include <string.h>
 
 #include "base/fft.h"
+#include "offline/elem.h"
 
-#define PI 3.14159265358979323846
-#define TAU (2.0 * PI)
-
-/* sin and cos of x, reduced to [-pi, pi], by their series (fifteen
- * terms: past 1e-16 there) */
-static void sin_cos(double x, double *s, double *c) {
-  x -= TAU * floor(x / TAU + 0.5);
-  const double x2 = x * x;
-  double ts = x, tc = 1.0, sv = x, cv = 1.0;
-  for (int i = 1; i <= 15; i++) {
-    ts *= -x2 / (double)((2 * i) * (2 * i + 1));
-    tc *= -x2 / (double)((2 * i - 1) * (2 * i));
-    sv += ts;
-    cv += tc;
-  }
-  *s = sv;
-  *c = cv;
-}
-
-/* atan(u) for |u| <= tan(pi / 8), by its series */
-static double atan_small(double u) {
-  const double u2 = u * u;
-  double t = u, a = u;
-  for (int k = 1; k <= 24; k++) {
-    t *= -u2;
-    a += t / (double)(2 * k + 1);
-  }
-  return a;
-}
-
-static double atan2_of(double y, double x) {
-  const double ax = fabs(x), ay = fabs(y);
-  if (ax == 0.0 && ay == 0.0) {
-    return 0.0;
-  }
-  const double t = ay > ax ? ax / ay : ay / ax;
-  double a = t > 0.41421356237309503
-                 ? PI / 4 + atan_small((t - 1.0) / (t + 1.0))
-                 : atan_small(t);
-  if (ay > ax) {
-    a = PI / 2 - a;
-  }
-  if (x < 0.0) {
-    a = PI - a;
-  }
-  return y < 0.0 ? -a : a;
-}
+#define PI UDSP_ELEM_PI
+#define TAU UDSP_ELEM_TAU
 
 size_t udsp_stretch_window(uint32_t rate) {
   const double want = 0.0213 * rate;
@@ -114,7 +70,7 @@ void udsp_stretch(const float *x, size_t n, size_t stride, double factor,
   udsp_fft_table(table, win);
   for (size_t i = 0; i < win; i++) {
     double s, c;
-    sin_cos(TAU * (double)i / (double)win, &s, &c);
+    udsp_elem_sin_cos(TAU * (double)i / (double)win, &s, &c);
     w[i] = (float)(0.5 - 0.5 * c);
   }
   for (size_t i = 0; i < nout; i++) {
@@ -156,12 +112,12 @@ void udsp_stretch(const float *x, size_t n, size_t stride, double factor,
         if (ha > 0) {
           const double cr = (double)xr[k] * pr[k] + (double)xi[k] * pi[k];
           const double ci = (double)xi[k] * pr[k] - (double)xr[k] * pi[k];
-          double dev = atan2_of(ci, cr) - om * (double)ha;
+          double dev = udsp_elem_atan2(ci, cr) - om * (double)ha;
           dev -= TAU * floor(dev / TAU + 0.5);
           adv = (om * (double)ha + dev) * (double)hs / (double)ha;
         }
         double s, c;
-        sin_cos(adv, &s, &c);
+        udsp_elem_sin_cos(adv, &s, &c);
         double nr = zr[k] * c - zi[k] * s, ni = zr[k] * s + zi[k] * c;
         const double nm = sqrt(nr * nr + ni * ni);
         nr /= nm;
