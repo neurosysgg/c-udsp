@@ -73,14 +73,26 @@ void udsp_r128_hist_add(UDSP_R128_HIST *dst, const UDSP_R128_HIST *src);
  * same readings. */
 
 #define UDSP_R128_SHORT_HOPS 30 /* 3 s of 100 ms */
+/* M and S are read every tick, a hop's this many (2.5 ms): over the same
+ * 400 ms and 3 s in whole ticks, ending at the tick just done -- a
+ * display's frame rate; the gated blocks keep their 100 ms */
+#define UDSP_R128_TICKS 40
+#define UDSP_R128_TICK_RING (UDSP_R128_SHORT_HOPS * UDSP_R128_TICKS)
 
 typedef struct {
   UDSP_R128 r;
-  double hop[UDSP_R128_SHORT_HOPS]; /* the last hops' weighted sums */
-  double momentary, shortterm;      /* mean energies, 0 none yet */
-  UDSP_R128_HIST program;           /* 400 ms blocks: integrated */
-  UDSP_R128_HIST range;             /* 3 s blocks: the loudness range */
-  int hold;                         /* nonzero: M and S only */
+  double hop[UDSP_R128_SHORT_HOPS];     /* the last hops' weighted sums */
+  double momentary, shortterm;          /* mean energies at the last hop (the
+                                         * gated blocks'), 0 none yet */
+  double tick[UDSP_R128_TICK_RING];     /* the last ticks' weighted sums */
+  uint32_t tick_n[UDSP_R128_TICK_RING]; /* and their frames */
+  uint64_t ticks;                       /* ticks done */
+  double tick_base;       /* r.acc where the tick under way began */
+  size_t tick_start;      /* r.acc_n there */
+  double live_m, live_s;  /* mean energies at the last tick, 0 none yet */
+  UDSP_R128_HIST program; /* 400 ms blocks: integrated */
+  UDSP_R128_HIST range;   /* 3 s blocks: the loudness range */
+  int hold;               /* nonzero: M and S only */
 } UDSP_R128_METER;
 
 void udsp_r128_meter_init(UDSP_R128_METER *m, int sample_rate, int channels);
@@ -88,8 +100,9 @@ void udsp_r128_meter_init(UDSP_R128_METER *m, int sample_rate, int channels);
 void udsp_r128_meter_reset(UDSP_R128_METER *m);
 void udsp_r128_meter_add(UDSP_R128_METER *m, const float *interleaved,
                          size_t frames);
-/* LUFS, -HUGE_VAL before there's a reading (S counts what it has of its 3 s
- * from the first 400 ms) */
+/* LUFS at the last tick, -HUGE_VAL before there's a reading (S counts
+ * what it has of its 3 s from the first 400 ms): a new one every tick
+ * (m->ticks counts them) */
 double udsp_r128_meter_momentary(const UDSP_R128_METER *m);
 double udsp_r128_meter_short(const UDSP_R128_METER *m);
 /* the loudness range in LU: the 10th to 95th percentile of the 3 s blocks

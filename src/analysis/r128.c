@@ -241,6 +241,36 @@ static void meter_hop(UDSP_R128_METER *m) {
   }
 }
 
+/* the frame of a hop where its tick k (0 .. UDSP_R128_TICKS - 1) ends:
+ * whole frames, the last at the hop's end */
+static size_t tick_end(size_t hop, uint64_t k) {
+  return (size_t)((uint64_t)hop * (k + 1) / UDSP_R128_TICKS);
+}
+
+/* a tick just ended, its weighted sum over n frames: M and S over the
+ * whole ticks of their windows */
+static void meter_tick(UDSP_R128_METER *m, double sum, size_t n) {
+  m->tick[m->ticks % UDSP_R128_TICK_RING] = sum;
+  m->tick_n[m->ticks % UDSP_R128_TICK_RING] = (uint32_t)n;
+  m->ticks++;
+  const uint64_t span = 4 * UDSP_R128_TICKS;
+  if (m->ticks < span) {
+    return;
+  }
+  const uint64_t have =
+      m->ticks < UDSP_R128_TICK_RING ? m->ticks : UDSP_R128_TICK_RING;
+  double e = 0.0, frames = 0.0;
+  for (uint64_t i = 0; i < have; i++) {
+    const uint64_t j = (m->ticks - 1 - i) % UDSP_R128_TICK_RING;
+    e += m->tick[j];
+    frames += m->tick_n[j];
+    if (i + 1 == span) {
+      m->live_m = e / frames;
+    }
+  }
+  m->live_s = e / frames;
+}
+
 void udsp_r128_meter_add(UDSP_R128_METER *m, const float *interleaved,
                          size_t frames) {
   if (!m->hold) {
@@ -249,23 +279,32 @@ void udsp_r128_meter_add(UDSP_R128_METER *m, const float *interleaved,
     m->program.peak = peak > m->program.peak ? peak : m->program.peak;
   }
   while (frames > 0) {
-    size_t n = m->r.hop - m->r.acc_n;
+    const size_t end = tick_end(m->r.hop, m->ticks % UDSP_R128_TICKS);
+    size_t n = end - m->r.acc_n;
     n = n > frames ? frames : n;
     udsp_r128_add(&m->r, interleaved, n);
     interleaved += n * (size_t)m->r.channels;
     frames -= n;
-    if (m->r.acc_n == 0) {
+    if (m->r.acc_n == 0) { /* a hop's end: its last tick's too */
+      meter_tick(m, m->r.sub[(m->r.hops - 1) % 4] - m->tick_base,
+                 m->r.hop - m->tick_start);
+      m->tick_base = 0.0;
+      m->tick_start = 0;
       meter_hop(m);
+    } else if (m->r.acc_n == end) {
+      meter_tick(m, m->r.acc - m->tick_base, end - m->tick_start);
+      m->tick_base = m->r.acc;
+      m->tick_start = end;
     }
   }
 }
 
 double udsp_r128_meter_momentary(const UDSP_R128_METER *m) {
-  return m->momentary > 0.0 ? to_lufs(m->momentary) : -HUGE_VAL;
+  return m->live_m > 0.0 ? to_lufs(m->live_m) : -HUGE_VAL;
 }
 
 double udsp_r128_meter_short(const UDSP_R128_METER *m) {
-  return m->shortterm > 0.0 ? to_lufs(m->shortterm) : -HUGE_VAL;
+  return m->live_s > 0.0 ? to_lufs(m->live_s) : -HUGE_VAL;
 }
 
 double udsp_r128_range(const UDSP_R128_HIST *h) {

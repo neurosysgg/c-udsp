@@ -79,7 +79,9 @@ r128.c           UDSP_R128: a program's integrated loudness (EBU R128 /
                  K-weighting derived per sample rate, 400 ms blocks every
                  100 ms, channel weights, both gates, the blocks in a
                  fixed histogram (UDSP_R128_HIST; two add up to an
-                 album). Stateful because a program is too long to hand
+                 album). Its live meter (UDSP_R128_METER) reads M and S
+                 every 2.5 ms tick over whole ticks, the gated blocks
+                 staying on the 100 ms hops. Stateful because a program is too long to hand
                  over whole without the caller allocating it; a separate
                  file from loudness.c for that reason, as spectrogram.c
                  is from spectrum.c.

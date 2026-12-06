@@ -228,8 +228,59 @@ static void test_meter(void) {
   UDSP_TEST_ASSERT(udsp_r128_range(&m.range) == 0.0, "no range with none");
 }
 
+/* M and S read every tick, not only every hop: a step up in level shows on
+ * M a tick later, and at a hop's end the ticks' M and S are the hops' */
+static void test_meter_ticks(void) {
+  static UDSP_R128_METER m;
+  static float buf[2 * 48000];
+  const int rate = 48000;
+  const size_t tick = 48000 / 10 / UDSP_R128_TICKS;
+  udsp_r128_meter_init(&m, rate, 2);
+  double phase = 0.0;
+  for (int i = 0; i < 48000; i++) {
+    buf[2 * i] = buf[2 * i + 1] = 0.01f * (float)sin(phase);
+    phase += 2.0 * M_PI * 1000.0 / rate;
+  }
+  udsp_r128_meter_add(&m, buf, 48000); /* a second, whole hops */
+  UDSP_TEST_ASSERT(m.ticks == 10 * UDSP_R128_TICKS, "a second: %llu ticks",
+                   (unsigned long long)m.ticks);
+  UDSP_TEST_ASSERT(fabs(m.live_m / m.momentary - 1.0) < 1e-9 &&
+                       fabs(m.live_s / m.shortterm - 1.0) < 1e-9,
+                   "at a hop's end: the hops' M and S");
+  const double quiet = udsp_r128_meter_momentary(&m);
+  for (int i = 0; i < 48000; i++) {
+    buf[2 * i] *= 10.0f;
+    buf[2 * i + 1] *= 10.0f;
+  }
+  udsp_r128_meter_add(&m, buf, tick - 1);
+  UDSP_TEST_ASSERT(udsp_r128_meter_momentary(&m) == quiet,
+                   "a tick short: no new reading");
+  udsp_r128_meter_add(&m, buf + 2 * (tick - 1), 1);
+  const double one = udsp_r128_meter_momentary(&m);
+  UDSP_TEST_ASSERT(one > quiet + 0.1, "a tick on: M up (%.3f -> %.3f)", quiet,
+                   one);
+  udsp_r128_meter_add(&m, buf + 2 * tick, tick);
+  UDSP_TEST_ASSERT(udsp_r128_meter_momentary(&m) > one,
+                   "and up again the next, mid-hop");
+  /* the same signal a frame at a time: the same readings */
+  static UDSP_R128_METER a;
+  udsp_r128_meter_init(&a, rate, 2);
+  udsp_r128_meter_init(&m, rate, 2);
+  udsp_r128_meter_add(&m, buf, 30000);
+  for (int i = 0; i < 30000; i++) {
+    udsp_r128_meter_add(&a, buf + 2 * i, 1);
+  }
+  UDSP_TEST_ASSERT(
+      a.ticks == m.ticks &&
+          fabs(udsp_r128_meter_momentary(&a) - udsp_r128_meter_momentary(&m)) <
+              1e-9 &&
+          fabs(udsp_r128_meter_short(&a) - udsp_r128_meter_short(&m)) < 1e-9,
+      "a frame at a time: the same ticks and readings");
+}
+
 int main(void) {
   test_meter();
+  test_meter_ticks();
   test_kweight_at_48k_is_the_spec_table();
   test_tech3341();
   test_other_rates();
